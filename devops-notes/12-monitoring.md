@@ -15,6 +15,8 @@ prometheus (:9090) ───────┘
           │ PromQL
           ▼
        Grafana ──> дашборд «Guestbook» (браузер, 127.0.0.1:3000)
+
+  Prometheus ──правила alerts.yml──> Alertmanager ──> Telegram
 ```
 
 - **Метрика** это число с именем, метками и временем: `redis_connected_clients{instance="redis-exporter:9121", job="redis"} 2`.
@@ -30,6 +32,7 @@ prometheus (:9090) ───────┘
 | `node-exporter` | метрики хоста: диск, CPU, RAM | 9100 |
 | `prometheus` | сбор и хранение | 9090 |
 | `grafana` | дашборды | 3000 |
+| `alertmanager` | принимает сработавшие алерты от Prometheus и отправляет в Telegram | 9093 |
 
 ## 2. Сети в Compose
 
@@ -37,7 +40,7 @@ prometheus (:9090) ───────┘
 |------|-----------|-------|
 | `edge` | frontend, api | прокси Nginx → API |
 | `backend` (`internal: true`) | api, redis, redis-exporter | API и экспортёр ходят в Redis, наружу выхода нет |
-| `metrics` | api, redis-exporter, node-exporter, prometheus | Prometheus забирает метрики |
+| `metrics` | api, redis-exporter, node-exporter, prometheus, alertmanager | Prometheus забирает метрики и шлёт алерты; отсюда Alertmanager выходит в интернет к Telegram (сеть не `internal`) |
 | `monitoring` (`internal: true`) | prometheus, grafana | Grafana ходит в Prometheus |
 
 Идея: у каждой пары «кто с кем говорит» своя сеть, остальное изолировано. Redis недоступен из `metrics`, а Grafana не видит API и Redis напрямую.
@@ -172,15 +175,149 @@ docker system df                                             # место под
 
 Что считать «всё хорошо»: в Explore запрос `up` возвращает по одной серии на цель, и у всех значение `1`.
 
-## 8. Деплой мониторинга на сервер
+## 8. Алерты
+
+**Схема:** Prometheus постоянно вычисляет правила из `alerts.yml`. Сработавшие алерты он отправляет в Alertmanager, а тот группирует их и шлёт в Telegram. Сам Prometheus уведомления не отправляет.
+
+**Состояния алерта:**
+
+- `inactive`: условие (`expr`) не выполняется;
+- `pending`: условие выполняется, но короче, чем `for`;
+- `firing`: условие держится дольше `for`, алерт отправляется;
+- когда условие пропадает, приходит сообщение `resolved` (`send_resolved: true`).
+
+`for` защищает от ложных тревог при коротких скачках.
+
+### Правила `prometheus/alerts.yml`
+
+```yaml
+groups:
+  - name: guestbook
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.instance }}) не отвечает"
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis недоступен (экспортёр жив, но Redis не отвечает)"
+
+      - alert: DiskAlmostFull
+        expr: 100 - (node_filesystem_avail_bytes{mountpoint="/",fstype!="rootfs"} / node_filesystem_size_bytes{mountpoint="/",fstype!="rootfs"} * 100) > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Диск занят на {{ $value | printf \"%.0f\" }}%"
+
+      - alert: RedisMemoryHigh
+        expr: redis_memory_used_bytes / (256 * 1024 * 1024) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis использует более 80% от mem_limit (256 МБ)"
+
+      - alert: HighCPU
+        expr: 100 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100 > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU загружен на {{ $value | printf \"%.0f\" }}% уже 10 минут"
+```
+
+- `{{ $labels.job }}` и `{{ $value }}` это шаблоны Prometheus (подставляют метку и текущее значение), не Ansible: файл копируется модулем `copy`, а не `template`.
+- В `RedisMemoryHigh` лимит 256 МБ взят из `mem_limit`: у Redis не задан `maxmemory`, поэтому `redis_memory_max_bytes` равен 0.
+
+### Подключение в `prometheus/prometheus.yml`
+
+```yaml
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+```
+
+В `docker-compose.yml` у Prometheus добавляются монтирование `./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro` и зависимость от `alertmanager`.
+
+### Alertmanager
+
+`alertmanager/alertmanager.yml`:
+
+```yaml
+route:
+  receiver: telegram
+  group_by: [alertname]
+  group_wait: 30s        # подождать: вдруг сработают сразу несколько, и отправить пачкой
+  repeat_interval: 4h    # если алерт всё ещё горит, напоминать раз в 4 часа
+
+receivers:
+  - name: telegram
+    telegram_configs:
+      - bot_token_file: /etc/alertmanager/telegram_token
+        chat_id: 123456789       # ваш chat id, числом, без кавычек
+        send_resolved: true
+```
+
+Сервис `alertmanager` в Compose: образ `prom/alertmanager`, сеть `metrics` (нужен выход в интернет, поэтому не `internal`), тома `./alertmanager/alertmanager.yml` и `./alertmanager/telegram_token` с `:ro`, том `alertmanager-data` для состояния, healthcheck на `/-/healthy`.
+
+### Telegram: токен и chat id
+
+| | Что это | Секрет? | Где лежит |
+|---|---|---|---|
+| **Токен бота** | строка `123456789:AAH...`, ключ управления ботом | да | файл `alertmanager/telegram_token` (одна строка, в `.gitignore`); на сервере GitHub Secret `TELEGRAM_BOT_TOKEN` |
+| **chat id** | число, адрес чата | нет | прямо в `alertmanager.yml` |
+
+Файл для токена нужен потому, что Alertmanager не подставляет переменные окружения в свой конфиг, зато умеет читать токен из файла (`bot_token_file`).
+
+Как получить:
+
+1. В Telegram написать **@BotFather**, `/newbot`, задать имя и username (заканчивается на `bot`). Он выдаст токен.
+2. Найти **своего** бота и нажать **Start** (бот не может писать первым).
+3. Открыть `https://api.telegram.org/bot<ТОКЕН>/getUpdates` и найти `"chat":{"id":...}`. Это chat id. Если вернулось `"result":[]`, боту ещё никто не писал. У группы id отрицательный (например, `-100...`).
+4. Проверить бота отдельно от Alertmanager (без `< >`, это только метки в примерах):
+
+   ```bash
+   TOKEN='токен'
+   CHAT_ID=123456789
+   curl -s "https://api.telegram.org/bot${TOKEN}/sendMessage" -d chat_id="$CHAT_ID" -d text="тест"
+   ```
+
+Если токен попал в чат, скриншот или репозиторий: в BotFather `/revoke` и использовать новый.
+
+### Проверка
+
+```bash
+docker compose exec prometheus promtool check config /etc/prometheus/prometheus.yml
+docker compose exec prometheus promtool check rules /etc/prometheus/alerts.yml
+docker compose exec prometheus wget -qO- http://127.0.0.1:9090/api/v1/alerts
+docker compose stop redis      # через ~1-2 минуты придёт RedisDown
+docker compose start redis     # придёт resolved
+```
+
+Состояние алертов видно и в Grafana Explore запросом `ALERTS`. После правки `alerts.yml` нужен `docker compose restart prometheus`.
+
+## 9. Деплой мониторинга на сервер
 
 Мониторинг выкатывается тем же плейбуком `ansible/deploy.yml` и тем же workflow `deploy`, что и приложение.
 
-1. **Секреты.** `GRAFANA_ADMIN_PASSWORD` лежит в GitHub Secrets. Workflow собирает `extra_vars.json` (через `jq`, вместе с `redis_password`, `ghcr_user`, `ghcr_token`) и передаёт его в Ansible. Первая задача плейбука `assert` падает с понятным сообщением, если переменной нет.
-2. **Файлы.** Модуль `copy` кладёт в `/opt/guestbook` файл `docker-compose.yml` и папки `prometheus/` и `grafana/` (права 0644 для файлов, 0755 для папок). Результат `register` (`prometheus_cfg`, `grafana_cfg`) говорит, изменились ли файлы.
+1. **Секреты.** `GRAFANA_ADMIN_PASSWORD` лежит в GitHub Secrets. Workflow собирает `extra_vars.json` (через `jq`, вместе с `redis_password`, `ghcr_user`, `ghcr_token`) и передаёт его в Ansible. Первая задача плейбука `assert` падает с понятным сообщением, если переменной нет. Токен Telegram-бота (`TELEGRAM_BOT_TOKEN`) передаётся так же и записывается в файл `alertmanager/telegram_token` модулем `copy` с `content:` и `no_log: true`.
+2. **Файлы.** Модуль `copy` кладёт в `/opt/guestbook` файл `docker-compose.yml` , папки `prometheus/` и `grafana/` и файл `alertmanager/alertmanager.yml` (его chat id не секрет, файл копируется как есть) (права 0644 для файлов, 0755 для папок). Результат `register` (`prometheus_cfg`, `grafana_cfg`) говорит, изменились ли файлы.
 3. **`.env`** собирается из шаблона `env.j2` (права 0600, `no_log: true`). В шаблоне обязательно должна быть строка `GRAFANA_ADMIN_PASSWORD={{ grafana_admin_password }}`, иначе Compose на сервере упадёт на `${GRAFANA_ADMIN_PASSWORD:?...}`.
 4. **Запуск.** `community.docker.docker_compose_v2`: `state: present`, `pull: missing`, `build: never`, `wait: true`, `wait_timeout: 180`. Образы приложения берутся из GHCR по SHA, образы Prometheus, Grafana и экспортёров из публичных реестров.
-5. **Перезапуск по условию.** `docker compose up` не пересоздаёт контейнер, если изменился только файл, смонтированный bind mount-ом: Prometheus не перечитает `prometheus.yml`, Grafana не увидит новый дашборд. Поэтому есть отдельная задача `state: restarted` для `prometheus` и `grafana` с условием `when: prometheus_cfg.changed or grafana_cfg.changed`. Если конфиги не менялись, перезапуска нет (идемпотентность).
+5. **Перезапуск по условию.** `docker compose up` не пересоздаёт контейнер, если изменился только файл, смонтированный bind mount-ом: Prometheus не перечитает `prometheus.yml`, Grafana не увидит новый дашборд. Поэтому есть отдельная задача `state: restarted` для `prometheus`, `grafana` и `alertmanager` с условием `when: prometheus_cfg.changed or grafana_cfg.changed or alertmanager_cfg.changed or alertmanager_token.changed`. Если конфиги не менялись, перезапуска нет (идемпотентность).
 6. **Проверки в плейбуке.** `uri` на `http://127.0.0.1:8080/api/health` (API через Nginx) и на `http://127.0.0.1:3000/api/health` (Grafana), оба с `until` / `retries: 10` / `delay: 3`: контейнеру нужно время подняться.
 7. **Проверка в workflow.** Негативный тест: `https://<домен>/api/metrics` на публичном домене должен вернуть **404**. Метрики API отдаются на порту 9100 внутри сети `metrics`, а Nginx проксирует только `/api/` на порт 3000. Тест проверяет, что внутренние метрики не торчат наружу.
 8. **Доступ к Grafana на сервере.** Порт привязан к `127.0.0.1:3000`, Caddy его не проксирует, UFW не открывает. Смотреть через SSH-туннель:
@@ -190,18 +327,18 @@ docker system df                                             # место под
    # затем открыть http://localhost:3000 (admin / GRAFANA_ADMIN_PASSWORD)
    ```
 
-9. **Ресурсы.** Сумма `mem_limit` всего стека около 1,9 ГБ (redis 256, api 256, frontend 256, redis-exporter 64, node-exporter 64, prometheus 512, grafana 512 МБ). Для почасового VPS проверьте запас: `free -h` и `docker stats --no-stream`.
+9. **Ресурсы.** Сумма `mem_limit` всего стека около 2 ГБ (redis 256, api 256, frontend 256, redis-exporter 64, node-exporter 64, prometheus 512, grafana 512, alertmanager 64 МБ). Для почасового VPS проверьте запас: `free -h` и `docker stats --no-stream`.
 
 Идея на будущее: дополнительная негативная проверка, что порт 3000 не отвечает снаружи (`curl --max-time 5 http://<IP>:3000` должен не соединиться).
 
-## 9. Что дальше
+## 10. Что дальше
 
-- **Алерты:** файл правил `prometheus/alerts.yml`, подключается через `rule_files:` в `prometheus.yml`. Примеры правил: `up == 0` дольше минуты, диск занят более 85%, Redis использует более 80% от `mem_limit`. Для уведомлений понадобится Alertmanager.
+- **Больше алертов:** частота ошибок и задержки API, срок действия TLS-сертификата, разные чаты или маршруты для `warning` и `critical`.
 - **cAdvisor:** метрики по каждому контейнеру (CPU, память, сеть).
 - **Метрики API:** частота запросов и задержки, 2-3 панели.
 - **Loki + Promtail:** логи контейнеров в той же Grafana.
 
-## 10. Каталог ошибок
+## 11. Каталог ошибок
 
 | Симптом | Причина | Решение |
 |---------|---------|---------|
@@ -222,3 +359,9 @@ docker system df                                             # место под
 | На сервере Compose пишет `GRAFANA_ADMIN_PASSWORD is not set` | в шаблоне `env.j2` нет этой переменной | добавить строку в `env.j2` |
 | Изменил дашборд или `prometheus.yml`, на сервере всё по-старому | контейнер не перезапущен: bind-mount файл не вызывает пересоздание | `docker compose restart prometheus grafana` (плейбук делает это сам при изменении файлов) |
 | Шаг «Check that metrics are not exposed publicly» красный | `/api/metrics` на домене вернул не 404 (метрики попали в публичный маршрут) | проверить `nginx.conf` и что метрики API идут только на порт 9100 в сети `metrics` |
+| Алерт `firing`, а в Telegram пусто | неверный `chat_id`, не нажали Start у бота, неверный или отозванный токен, нечитаемый файл токена, Alertmanager в `internal`-сети | `docker compose logs alertmanager` (`chat not found`, `Unauthorized`); проверить бота через `curl .../sendMessage`; сервис должен быть в сети `metrics` |
+| `getUpdates` возвращает `"result":[]` | боту никто не писал | открыть бота, нажать Start, обновить страницу |
+| `syntax error near unexpected token` в `curl` | в команду вставили `<токен>` с угловыми скобками из примера | убрать `< >` |
+| `promtool check rules` ругается | ошибка YAML или PromQL в `alerts.yml` | исправить, затем `docker compose restart prometheus` |
+| Изменил `alerts.yml`, поведение прежнее | Prometheus не перечитал правила | `docker compose restart prometheus` |
+| Деплой падает на `assert`, нет `telegram_bot_token` | секрет `TELEGRAM_BOT_TOKEN` не создан или не передан | `gh secret set TELEGRAM_BOT_TOKEN --env production` |
