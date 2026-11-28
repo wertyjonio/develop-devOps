@@ -56,6 +56,23 @@
         directory_mode: "0755"
       register: grafana_cfg
 
+    - name: Создать папку alertmanager
+      ansible.builtin.file:
+        path: "{{ app_dir }}/alertmanager"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+
+    - name: Скопировать alertmanager
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../guestbook-new/alertmanager/"
+        dest: "{{ app_dir }}/alertmanager/"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+      register: alertmanager_cfg
+
     - name: Создать .env из шаблона
       ansible.builtin.template:
         src: env.j2
@@ -84,11 +101,11 @@
     - name: Перезапустить Prometheus и Grafana при смене конфигов  
       community.docker.docker_compose_v2:
         project_src: "{{ app_dir }}"
-        services: [prometheus, grafana]
+        services: [prometheus, grafana, alertmanager]
         state: restarted
         wait: true
         wait_timeout: 120
-      when: prometheus_cfg.changed or grafana_cfg.changed
+      when: prometheus_cfg.changed or grafana_cfg.changed or alertmanager_cfg.changed
 
     - name: Проверить health через nginx
       ansible.builtin.uri:
@@ -107,3 +124,5 @@
       until: grafana_health.status == 200
       retries: 10
       delay: 3
+    
+    

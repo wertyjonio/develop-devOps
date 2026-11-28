@@ -123,6 +123,7 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=15d
     volumes:
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     healthcheck:
@@ -135,6 +136,7 @@ services:
       - api
       - redis-exporter
       - node-exporter
+      - alertmanager
 
   grafana:
     image: grafana/grafana:12.0.0
@@ -185,7 +187,30 @@ services:
     volumes:
       - /:/host:ro
 
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    networks: [metrics]
+    logging: *default-logging
+    cpus: 0.25 
+    mem_limit: 64m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/telegram_token:/etc/alertmanager/telegram_token:ro
+      - alertmanager-data:/alertmanager
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO http://127.0.0.1:9093/-/healthy > /dev/null/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
 volumes:
   redis-data:
   prometheus-data:
   grafana-data:
+  alertmanager-data:

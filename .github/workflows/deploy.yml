@@ -77,6 +77,8 @@ jobs:
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
         run: |
           umask 077
           mkdir -p ~/.ssh
@@ -88,6 +90,8 @@ jobs:
             --arg grafana_admin_password "$GRAFANA_ADMIN_PASSWORD" \
             --arg ghcr_user "$GHCR_USER" \
             --arg ghcr_token "$GHCR_TOKEN" \
+            --arg telegram_bot_token "$TELEGRAM_BOT_TOKEN" \
+            --arg tg_chat_id "$TELEGRAM_CHAT_ID" \
             '$ARGS.named' > "$RUNNER_TEMP/extra_vars.json"
           printf '[vps]\n%s ansible_user=deploy ansible_ssh_private_key_file=%s\n' \
             "$HOST" "$HOME/.ssh/deploy_key" > "$RUNNER_TEMP/inventory.ini"
