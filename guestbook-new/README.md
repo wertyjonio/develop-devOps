@@ -10,7 +10,7 @@ The application runs in three containers:
 - **api**: a **Node.js (Express)** REST API
 - **redis**: **Redis** as the data store
 
-Next to them runs a monitoring stack: **Prometheus**, **Grafana**, **redis-exporter** and **node-exporter** (see [Monitoring](#monitoring)).
+Next to them runs a monitoring stack: **Prometheus**, **Grafana**, **redis-exporter**, **node-exporter** and **Alertmanager** (see [Monitoring](#monitoring)).
 
 ```
 browser ──HTTPS──> Caddy (host, production only)
@@ -22,7 +22,8 @@ browser ──HTTPS──> Caddy (host, production only)
 
 prometheus ──scrapes──> api (:9100), redis-exporter (:9121), node-exporter (:9100)
     │
-    └──> grafana (published on 127.0.0.1:3000)
+    ├──> grafana (published on 127.0.0.1:3000)
+    └──alerts──> alertmanager ──> Telegram
 ```
 
 Locally you open the frontend directly on `http://localhost:8080` and Grafana on `http://localhost:3000`; on the server Caddy sits in front of the frontend and terminates HTTPS (see [HTTPS and domain](#https-and-domain-production)).
@@ -33,7 +34,7 @@ Four Compose networks keep the services apart:
 |--------------|----------------------------------------------------------|---------|
 | `edge`       | frontend, api                                            | Nginx proxies requests to the API |
 | `backend`    | api, redis, redis-exporter (`internal: true`)            | the API and the exporter talk to the database; no way out |
-| `metrics`    | api, redis-exporter, node-exporter, prometheus           | Prometheus scrapes metrics |
+| `metrics`    | api, redis-exporter, node-exporter, prometheus           | Prometheus scrapes metrics; Alertmanager reaches Telegram from here |
 | `monitoring` | prometheus, grafana (`internal: true`)                   | Grafana queries Prometheus |
 
 The frontend and Redis share no network, so the frontend cannot reach the database even if it is compromised. Prometheus cannot reach Redis directly either: it only sees the exporters and the API on `metrics`.
@@ -47,7 +48,7 @@ The frontend and Redis share no network, so the frontend cannot reach the databa
 - Two client-side routes (`/` and `/about`), so refreshing a deep link works thanks to the SPA fallback in the Nginx config
 - Only the frontend (and Grafana) publish ports, and by default only on `127.0.0.1`; the API, Redis and Prometheus are reachable only inside the Compose networks
 - Redis is password-protected and its data survives restarts (named volume + AOF persistence)
-- Monitoring out of the box: metrics for the API, Redis and the host, and a provisioned Grafana dashboard
+- Monitoring out of the box: metrics for the API, Redis and the host, a provisioned Grafana dashboard and Telegram alerts
 
 ## Tech stack
 
@@ -56,7 +57,7 @@ The frontend and Redis share no network, so the frontend cannot reach the databa
 - **Database:** Redis 7.4
 - **Web server / proxy:** Nginx
 - **HTTPS / reverse proxy (production):** Caddy
-- **Monitoring:** Prometheus, Grafana, redis_exporter, node-exporter
+- **Monitoring:** Prometheus, Grafana, Alertmanager, redis_exporter, node-exporter
 - **Infrastructure:** Docker, Docker Compose
 - **CI/CD:** GitHub Actions, GitHub Container Registry, hadolint, Trivy, gitleaks
 
@@ -82,7 +83,11 @@ The frontend and Redis share no network, so the frontend cannot reach the databa
 │       ├── main.js
 │       └── style.css
 ├── prometheus/
-│   └── prometheus.yml      # scrape targets, scrape interval
+│   ├── prometheus.yml      # scrape targets, scrape interval, link to alert rules and Alertmanager
+│   └── alerts.yml          # alert rules
+├── alertmanager/
+│   ├── alertmanager.yml    # routing and the Telegram receiver (chat id)
+│   └── telegram_token      # bot token, ONE line, git-ignored
 ├── grafana/
 │   ├── dashboards/
 │   │   └── guestbook.json  # the dashboard, exported from Grafana
@@ -145,6 +150,8 @@ The API and Redis read their settings from environment variables, provided throu
 
 If you change `PORT`, update `proxy_pass` in `frontend/nginx.conf` as well.
 
+Alerting has two more settings that do not live in `.env`: the Telegram bot token in `alertmanager/telegram_token` (one line, git-ignored) and the chat id in `alertmanager/alertmanager.yml` (not a secret).
+
 ## API
 
 All endpoints are reachable through the frontend under the `/api` prefix, for example `http://localhost:8080/api/health`.
@@ -179,7 +186,7 @@ curl localhost:8080/api/messages
 | `api`      | built from `./api` | Express app running as the unprivileged `node` user. The final image contains no npm. Configuration comes from `.env`. A healthcheck calls `/health`. Starts only after Redis reports `healthy`. Exposes metrics on a separate port (9100) inside the `metrics` network. |
 | `redis`    | `redis:7.4-alpine` | Runs as a non-root user with `--appendonly yes` and a password. Data lives in the `redis-data` named volume mounted at `/data`. A healthcheck tells Compose when it is ready. |
 
-Startup order: `redis` (healthy) -> `api` (healthy) -> `frontend`. The monitoring stack starts after the services it scrapes: `prometheus` waits for `api` and `redis-exporter`, `grafana` waits for a healthy `prometheus`.
+Startup order: `redis` (healthy) -> `api` (healthy) -> `frontend`. The monitoring stack starts after the services it scrapes: `prometheus` waits for `api`, `redis-exporter` and `alertmanager`, `grafana` waits for a healthy `prometheus`.
 
 Dockerfile practices used here: dependencies are installed before the source is copied (so the layer cache is reused), `npm ci` for reproducible installs, multi-stage builds, `.dockerignore` files to keep `node_modules`, `.env` and build output out of the images, and an unprivileged user in every final image.
 
@@ -191,6 +198,7 @@ Dockerfile practices used here: dependencies are installed before the source is 
 | `grafana`        | `grafana/grafana`              | dashboards; published on `127.0.0.1:3000` only |
 | `redis-exporter` | `oliver006/redis_exporter`     | turns Redis internals into Prometheus metrics (reads the password from `.env`) |
 | `node-exporter`  | `prom/node-exporter`           | host metrics: disk, CPU, memory |
+| `alertmanager`   | `prom/alertmanager`            | receives firing alerts from Prometheus and sends them to Telegram |
 
 Prometheus scrape targets (`prometheus/prometheus.yml`): `prometheus` itself, `api:9100`, `redis-exporter:9121` and `node-exporter:9100`. Targets are addressed by Compose service name inside the `metrics` network, so none of these ports is published on the host.
 
@@ -204,6 +212,27 @@ Nothing in Grafana has to be clicked together after a fresh start:
 
 Both folders are mounted read-only. To change the dashboard: edit it in the Grafana UI, **Export → Export as JSON** (with "Export the dashboard to use in another instance" turned off) and overwrite `guestbook.json`.
 
+### Alerting
+
+Rules live in `prometheus/alerts.yml`. Prometheus evaluates them continuously; an alert is **inactive** while its condition is false, **pending** while it is true but shorter than `for:`, and **firing** after that. Firing alerts go to Alertmanager, which sends them to a Telegram chat (`send_resolved: true` also reports when the problem is gone).
+
+| Alert             | Fires when                                                | For  |
+|-------------------|-----------------------------------------------------------|------|
+| `TargetDown`      | any scrape target is down (`up == 0`)                     | 1 m  |
+| `RedisDown`       | the exporter works but cannot reach Redis (`redis_up == 0`) | 1 m |
+| `DiskAlmostFull`  | the root filesystem is more than 85% full                 | 5 m  |
+| `RedisMemoryHigh` | Redis uses more than 80% of its 256 MB `mem_limit`        | 5 m  |
+| `HighCPU`         | host CPU load above 90%                                   | 10 m |
+
+Setting up the Telegram side:
+
+1. Create a bot with **@BotFather** (`/newbot`); it returns a **token**.
+2. Open your bot in Telegram and press **Start** (a bot cannot write first), then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and read `chat.id`: that is the **chat id**.
+3. Put the token into `alertmanager/telegram_token` (one line, listed in `.gitignore`) and the chat id into `alertmanager/alertmanager.yml`. The config points to the token file with `bot_token_file`, because Alertmanager does not expand environment variables in its config.
+4. Test the bot before blaming Alertmanager: `curl -s "https://api.telegram.org/bot${TOKEN}/sendMessage" -d chat_id="$CHAT_ID" -d text="test"`.
+
+If a token leaks, revoke it with `/revoke` in BotFather and use the new one.
+
 ### Checks
 
 ```bash
@@ -212,6 +241,13 @@ docker compose exec prometheus wget -qO- 'http://127.0.0.1:9090/api/v1/targets' 
 
 # metrics of the API
 docker compose exec api wget -qO- http://127.0.0.1:9100/metrics | head -20
+
+# validate the Prometheus config and the alert rules
+docker compose exec prometheus promtool check config /etc/prometheus/prometheus.yml
+docker compose exec prometheus promtool check rules /etc/prometheus/alerts.yml
+
+# current alerts
+docker compose exec prometheus wget -qO- http://127.0.0.1:9090/api/v1/alerts
 ```
 
 In Grafana, **Explore** with the query `up` should show one series per target, all with the value `1`.
@@ -233,6 +269,7 @@ Applied to the services in `docker-compose.yml`:
 - **`init: true`** for the API, so signals are forwarded and zombie processes are reaped.
 - **Secrets stay out of the repo:** `.env` is git-ignored, `.env.example` holds safe placeholders.
 - **Pinned versions:** the monitoring images use fixed version tags, not `latest`.
+- **Bot token:** kept in a git-ignored file (locally) or a GitHub secret (on the server), never in the repository or in `.env.example`.
 
 ## HTTPS and domain (production)
 
@@ -277,7 +314,7 @@ A separate `security` workflow scans the whole git history for leaked secrets wi
 
 ### Deployment
 
-The manual `deploy` workflow rolls a commit SHA out to the VPS with Ansible. The playbook copies `docker-compose.yml`, `prometheus/` and `grafana/` to the server, renders `.env` from a template (`REDIS_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` come from GitHub Secrets), starts the stack from GHCR images, restarts Prometheus and Grafana when their config files changed, and waits for the API (through Nginx) and Grafana to answer their health checks. Finally the workflow checks the public site over HTTPS and that `/api/metrics` returns 404 on the domain, i.e. the API's metrics port is not routed to the internet.
+The manual `deploy` workflow rolls a commit SHA out to the VPS with Ansible. The playbook copies `docker-compose.yml`, `prometheus/`, `grafana/` and `alertmanager/alertmanager.yml` to the server, renders `.env` from a template (`REDIS_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` come from GitHub Secrets), writes the Telegram bot token (`TELEGRAM_BOT_TOKEN` secret) to `alertmanager/telegram_token`, starts the stack from GHCR images, restarts Prometheus, Grafana and Alertmanager when their config files changed, and waits for the API (through Nginx) and Grafana to answer their health checks. Finally the workflow checks the public site over HTTPS and that `/api/metrics` returns 404 on the domain, i.e. the API's metrics port is not routed to the internet.
 
 ## Local development (frontend)
 
@@ -301,6 +338,7 @@ The dev server runs on http://localhost:5173 and proxies `/api` to the Nginx con
   ```
 - **Failure behavior:** run `docker compose stop redis`, watch the status indicator turn red and read `docker compose logs api`. Run `docker compose start redis` and the app recovers on its own.
 - **Watch it in Grafana:** with `redis` stopped, the `redis_up` series drops to 0 and the availability panel changes; start Redis again and it recovers.
+- **Alerts:** `docker compose stop redis`; after about a minute `RedisDown` fires and a message arrives in Telegram. `docker compose start redis` and a "resolved" message follows.
 - **Dashboards as code:** `docker compose down -v && docker compose up -d`. After about 30 seconds the Guestbook dashboard is back with working panels, created from files only.
 - **Isolation:** `curl localhost:9090` (Prometheus) and `curl localhost:9121/metrics` (redis-exporter) fail from the host, because they publish no ports. Port 3000 on the host is Grafana, not the API; the API is reachable only through Nginx at `/api/`.
 - **Network segmentation:** try to resolve Redis from the frontend, for example `docker compose exec frontend getent hosts redis` (it fails), then run the same command in `api` (it succeeds).
@@ -338,6 +376,10 @@ docker compose restart prometheus  # after editing prometheus.yml
 - **I changed `prometheus.yml` or the dashboard on the server, but nothing changed:** `docker compose up` does not recreate a container when only a bind-mounted file changed. The deploy playbook restarts Prometheus and Grafana in that case; by hand: `docker compose restart prometheus grafana`.
 - **Grafana dashboard is missing after start:** `docker compose logs grafana | grep -i provisioning`; usual causes are a wrong `path` in `dashboards.yml`, invalid JSON, or the file not being in `grafana/dashboards/`.
 - **Panels say "datasource not found":** the datasource `uid` in the dashboard JSON is not `prometheus`; fix it in the JSON and make sure `datasources.yml` sets `uid: prometheus`.
+- **An alert is `firing` but nothing arrives in Telegram:** `docker compose logs alertmanager`. `chat not found` means the chat id is wrong or you never pressed Start in the bot; `Unauthorized` means a wrong or revoked token; a file error means the token file is missing or unreadable. Alertmanager also needs a network without `internal` (it is on `metrics`) to reach Telegram.
+- **`getUpdates` returns `"result":[]`:** nobody has written to the bot yet; send it a message and reload.
+- **`syntax error near unexpected token` when testing the bot with `curl`:** the `< >` around the token and id in examples are placeholders; remove them.
+- **I changed `alerts.yml` but nothing changed:** `docker compose restart prometheus` (and check the file with `promtool check rules`).
 - **A scrape target is `down` (or "No data" in Explore):** check `scrapeUrl` and `lastError` in the Prometheus targets API (see the checks above); usual causes are a wrong service name or port in `prometheus.yml`. Give Prometheus a minute after a fresh start.
 - **node-exporter fails with `path / is mounted on / but it is not a shared or slave mount`:** drop `rslave` from the bind mount (`/:/host:ro`); it does not work under WSL2.
 - **Caddy does not get a certificate:** check that the DuckDNS record points to the current server IP, that ports 80 and 443 are open in UFW, and read `journalctl -u caddy`.
@@ -357,7 +399,7 @@ docker compose restart prometheus  # after editing prometheus.yml
 
 ## Ideas for next steps
 
-- alerting: Prometheus alert rules (target down, disk almost full, Redis memory) and Alertmanager
+- more alerts: API error rate and latency, TLS certificate expiry; separate chats or routes for `warning` and `critical`
 - per-container metrics with cAdvisor, and request rate and latency panels for the API
 - logs in Grafana with Loki and Promtail
 - put Grafana behind Caddy with authentication (on the VPS it is reachable only through an SSH tunnel for now)
