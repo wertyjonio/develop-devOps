@@ -158,3 +158,4 @@ All workflows live in [`.github/workflows/`](.github/workflows/). Project workfl
 ├── devops-notes/               # personal reference notes and Docker practice tasks
 └── README.md
 ```
+Проект переехал на gitlab: https://gitlab.com/personal-group651849/develop-devOps
