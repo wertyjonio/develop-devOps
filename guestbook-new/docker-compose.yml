@@ -188,7 +188,7 @@ services:
       - /:/host:ro
 
   alertmanager:
-    image: prom/alertmanager:v0.28.1
+    image: prom/alertmanager:v0.35.1
     restart: unless-stopped
     networks: [metrics]
     mem_limit: 64m
